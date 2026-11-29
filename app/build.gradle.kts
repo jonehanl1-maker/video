@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.soulmask.cam"
-    compileSdk = 37
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.soulmask.cam"
