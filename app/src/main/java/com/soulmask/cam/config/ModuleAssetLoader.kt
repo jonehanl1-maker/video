@@ -106,6 +106,7 @@ class ModuleAssetLoader(
                     nativeLoaded = true
                     Log.i(TAG, "Loaded MediaPipe JNI from extracted cache: ${targetSo.absolutePath}")
                 }
+                Unit
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed to load MediaPipe JNI in hooked process: ${t.message}", t)
             }
