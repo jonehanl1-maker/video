@@ -7,6 +7,7 @@ import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.Camera
 import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
@@ -29,6 +30,7 @@ import java.util.concurrent.ConcurrentHashMap
 class CameraHookModule : XposedModule() {
 
     private val activeInterceptors = ConcurrentHashMap<Any, SurfaceInterceptor>()
+    private val surfaceRedirectMap = ConcurrentHashMap<Surface, Surface>()
     @Volatile
     private var hostApp: Context? = null
     @Volatile
@@ -137,23 +139,27 @@ class CameraHookModule : XposedModule() {
                     val settings = readSettings()
                     val origSt = chain.getArg(0) as? SurfaceTexture
                     if (settings.moduleEnabled && origSt != null) {
-                        val loader = createLoader(apkPath)
-                        if (loader != null) {
-                            val ic = SurfaceInterceptor(
-                                loader = loader,
-                                targetSurface = Surface(origSt),
-                                width = lastCam1W,
-                                height = lastCam1H,
-                                settingsProvider = { readSettings() }
-                            )
-                            ic.startBlocking()
-                            val hookedSt = ic.inputSurfaceTexture
-                            if (hookedSt != null) {
-                                activeInterceptors[origSt]?.release()
-                                activeInterceptors[origSt] = ic
-                                log(Log.INFO, TAG, "Hooked Camera1.setPreviewTexture")
-                                return@intercept chain.proceed(arrayOf(hookedSt))
+                        try {
+                            val loader = createLoader(apkPath)
+                            if (loader != null) {
+                                val ic = SurfaceInterceptor(
+                                    loader = loader,
+                                    targetSurface = Surface(origSt),
+                                    width = lastCam1W,
+                                    height = lastCam1H,
+                                    settingsProvider = { readSettings() }
+                                )
+                                ic.startBlocking()
+                                val hookedSt = ic.inputSurfaceTexture
+                                if (hookedSt != null) {
+                                    activeInterceptors[origSt]?.release()
+                                    activeInterceptors[origSt] = ic
+                                    log(Log.INFO, TAG, "Hooked Camera1.setPreviewTexture")
+                                    return@intercept chain.proceed(arrayOf(hookedSt))
+                                }
                             }
+                        } catch (t: Throwable) {
+                            log(Log.WARN, TAG, "Camera1.setPreviewTexture fallback: ${t.message}")
                         }
                     }
                     chain.proceed()
@@ -225,9 +231,32 @@ class CameraHookModule : XposedModule() {
         }
     }
 
-    // 3. Camera2 GPU Surface (Aperture Camera, Telegram, WhatsApp, modern WeChat)
+    // 3. Camera2 GPU Surface + CaptureRequest.Builder.addTarget redirect
     private fun hookCamera2Surface(classLoader: ClassLoader, apkPath: String?) {
         try {
+            // CRITICAL: Redirect CaptureRequest.Builder.addTarget / removeTarget to hooked Surface!
+            hook(CaptureRequest.Builder::class.java.getDeclaredMethod("addTarget", Surface::class.java))
+                .intercept { chain ->
+                    val orig = chain.getArg(0) as? Surface
+                    val redirected = if (orig != null) surfaceRedirectMap[orig] else null
+                    if (redirected != null && redirected.isValid) {
+                        chain.proceed(arrayOf(redirected))
+                    } else {
+                        chain.proceed()
+                    }
+                }
+
+            hook(CaptureRequest.Builder::class.java.getDeclaredMethod("removeTarget", Surface::class.java))
+                .intercept { chain ->
+                    val orig = chain.getArg(0) as? Surface
+                    val redirected = if (orig != null) surfaceRedirectMap[orig] else null
+                    if (redirected != null) {
+                        chain.proceed(arrayOf(redirected))
+                    } else {
+                        chain.proceed()
+                    }
+                }
+
             val implClass = Class.forName("android.hardware.camera2.impl.CameraDeviceImpl", false, classLoader)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -236,29 +265,34 @@ class CameraHookModule : XposedModule() {
                     val settings = readSettings()
                     val cfg = chain.getArg(0) as? SessionConfiguration
                     if (settings.moduleEnabled && cfg != null) {
-                        val loader = createLoader(apkPath)
-                        if (loader != null) {
-                            val newOutputs = cfg.outputConfigurations.map { outCfg ->
-                                val origSurface = outCfg.surface
-                                if (origSurface != null && origSurface.isValid && isRenderableSurface(origSurface)) {
-                                    val ic = SurfaceInterceptor(
-                                        loader = loader,
-                                        targetSurface = origSurface,
-                                        settingsProvider = { readSettings() }
-                                    )
-                                    val hooked = ic.startBlocking()
-                                    if (hooked != null) {
-                                        activeInterceptors[origSurface]?.release()
-                                        activeInterceptors[origSurface] = ic
-                                        OutputConfiguration(hooked)
+                        try {
+                            val loader = createLoader(apkPath)
+                            if (loader != null) {
+                                val newOutputs = cfg.outputConfigurations.map { outCfg ->
+                                    val origSurface = outCfg.surface
+                                    if (origSurface != null && origSurface.isValid && isRenderableSurface(origSurface)) {
+                                        val ic = SurfaceInterceptor(
+                                            loader = loader,
+                                            targetSurface = origSurface,
+                                            settingsProvider = { readSettings() }
+                                        )
+                                        val hooked = ic.startBlocking()
+                                        if (hooked != null) {
+                                            activeInterceptors[origSurface]?.release()
+                                            activeInterceptors[origSurface] = ic
+                                            surfaceRedirectMap[origSurface] = hooked
+                                            OutputConfiguration(hooked)
+                                        } else outCfg
                                     } else outCfg
-                                } else outCfg
+                                }
+                                val replaced = SessionConfiguration(
+                                    cfg.sessionType, newOutputs, cfg.executor, cfg.stateCallback
+                                )
+                                log(Log.INFO, TAG, "Hooked Camera2 SessionConfiguration (${newOutputs.size})")
+                                return@intercept chain.proceed(arrayOf(replaced))
                             }
-                            val replaced = SessionConfiguration(
-                                cfg.sessionType, newOutputs, cfg.executor, cfg.stateCallback
-                            )
-                            log(Log.INFO, TAG, "Hooked Camera2 SessionConfiguration (${newOutputs.size})")
-                            return@intercept chain.proceed(arrayOf(replaced))
+                        } catch (t: Throwable) {
+                            log(Log.WARN, TAG, "SessionConfiguration hook fallback: ${t.message}")
                         }
                     }
                     chain.proceed()
@@ -277,25 +311,30 @@ class CameraHookModule : XposedModule() {
                     @Suppress("UNCHECKED_CAST")
                     val surfaces = chain.getArg(0) as? List<Surface>
                     if (settings.moduleEnabled && surfaces != null) {
-                        val loader = createLoader(apkPath)
-                        if (loader != null) {
-                            val replaced = surfaces.map { orig ->
-                                if (orig.isValid && isRenderableSurface(orig)) {
-                                    val ic = SurfaceInterceptor(
-                                        loader = loader,
-                                        targetSurface = orig,
-                                        settingsProvider = { readSettings() }
-                                    )
-                                    val hooked = ic.startBlocking()
-                                    if (hooked != null) {
-                                        activeInterceptors[orig]?.release()
-                                        activeInterceptors[orig] = ic
-                                        hooked
+                        try {
+                            val loader = createLoader(apkPath)
+                            if (loader != null) {
+                                val replaced = surfaces.map { orig ->
+                                    if (orig.isValid && isRenderableSurface(orig)) {
+                                        val ic = SurfaceInterceptor(
+                                            loader = loader,
+                                            targetSurface = orig,
+                                            settingsProvider = { readSettings() }
+                                        )
+                                        val hooked = ic.startBlocking()
+                                        if (hooked != null) {
+                                            activeInterceptors[orig]?.release()
+                                            activeInterceptors[orig] = ic
+                                            surfaceRedirectMap[orig] = hooked
+                                            hooked
+                                        } else orig
                                     } else orig
-                                } else orig
+                                }
+                                log(Log.INFO, TAG, "Hooked Camera2 Surface list (${replaced.size})")
+                                return@intercept chain.proceed(arrayOf(replaced, chain.getArg(1), chain.getArg(2)))
                             }
-                            log(Log.INFO, TAG, "Hooked Camera2 Surface list (${replaced.size})")
-                            return@intercept chain.proceed(arrayOf(replaced, chain.getArg(1), chain.getArg(2)))
+                        } catch (t: Throwable) {
+                            log(Log.WARN, TAG, "Legacy Camera2 hook fallback: ${t.message}")
                         }
                     }
                     chain.proceed()
@@ -305,6 +344,7 @@ class CameraHookModule : XposedModule() {
             hook(implClass.getDeclaredMethod("close")).intercept { chain ->
                 activeInterceptors.values.forEach { it.release() }
                 activeInterceptors.clear()
+                surfaceRedirectMap.clear()
                 chain.proceed()
             }
         } catch (t: Throwable) {
@@ -312,8 +352,12 @@ class CameraHookModule : XposedModule() {
         }
     }
 
-    private fun isRenderableSurface(surface: Surface): Boolean =
-        !surface.toString().contains("ImageReader", ignoreCase = true)
+    private fun isRenderableSurface(surface: Surface): Boolean {
+        val desc = surface.toString()
+        // Only intercept GPU preview/video surfaces; skip CPU ImageReader & still JPEG capture surfaces
+        return !desc.contains("ImageReader", ignoreCase = true) &&
+            !desc.contains("MediaCodec", ignoreCase = true)
+    }
 
     companion object {
         private const val TAG = "SoulMaskCam"
