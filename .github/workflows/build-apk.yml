@@ -29,11 +29,16 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Install Android SDK 37
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37"
+
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SoulMaskCam-v3.1-API102-apk
+          name: SoulMaskCam-v3.2-API102-apk
           path: app/build/outputs/apk/debug/app-debug.apk
